@@ -51,6 +51,9 @@ class InstrumentSpec:
     group: str
     commission_per_side: float
     fees_per_side: float
+    session_tz: str = "UTC"            # Zeitzone der Referenz-Session (Kassamarkt-Eröffnung)
+    session_open: str = "09:00"        # HH:MM lokale Zeit
+    session_close: str = "17:30"
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,7 @@ class Signal:
     confidence: float | None = None   # 0..1, kann Größe nur senken
     expected_gross_r: float | None = None  # für Exits ohne festes Ziel (Trailing): Brutto-E[R] aus Backtest
     reason: str = ""
+    features: dict = field(default_factory=dict, compare=False)  # Feature-Snapshot für Meta-Labeling
 
     @property
     def stop_distance(self) -> float:

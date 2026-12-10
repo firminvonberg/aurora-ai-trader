@@ -31,6 +31,8 @@ class MarketContext:
     high_volatility: bool = False
     stress: bool = False
     baseline_probability: float | None = None  # historische Trefferquote der Regel (p0)
+    baseline_expected_r: float | None = None   # historischer Brutto-E[R] für Signale ohne festes Ziel
+    blackout: str | None = None                # Name des Events, falls Blackout-Fenster
     correlations: dict[str, float] = field(default_factory=dict)  # Korrelation zu offenen Instrumenten
     max_margin_qty: int | None = None  # aus What-If-Abfrage (q_margin)
     prices: dict[str, float] = field(default_factory=dict)  # aktuelle Preise offener Positionen
@@ -51,12 +53,16 @@ class RiskEngine:
         self.kill.check_losses(c.drawdown, c.daily_loss, c.weekly_loss,
                                self.r.kill_switch_drawdown, self.r.max_daily_loss, self.r.max_weekly_loss)
 
-    def evaluate(self, signal: Signal, positions: list[Position], ctx: MarketContext) -> RiskDecision:
+    def evaluate(self, signal: Signal, positions: list[Position], ctx: MarketContext,
+                 research_skip_expectancy: bool = False) -> RiskDecision:
+        """Prüft ein Signal. `research_skip_expectancy` überspringt NUR die E[R]-Schwellen und ist
+        ausschließlich für Trainingsfenster im Walk-Forward gedacht (Messung der Roh-Trefferquote).
+        Kosten-, Größen- und alle Verlustlimits gelten immer."""
         reasons: list[str] = []
 
         def reject(msg: str, **kw) -> RiskDecision:
             reasons.append(msg)
-            log.info("Abgelehnt %s %s: %s", signal.instrument, signal.side.value, msg)
+            log.debug("Abgelehnt %s %s: %s", signal.instrument, signal.side.value, msg)
             return RiskDecision(False, 0, reasons, **kw)
 
         self.refresh_limits()
@@ -107,6 +113,9 @@ class RiskEngine:
             if abs(rho) > 0.5 and same_direction:
                 correlated_same_dir += 1
 
+        if ctx.blackout:
+            return reject(f"Event-Blackout: {ctx.blackout}")
+
         # --- Regime
         f_regime = regime_factor(ctx.regime_ok, ctx.high_volatility, ctx.stress)
         if f_regime == 0.0:
@@ -123,13 +132,19 @@ class RiskEngine:
             gross_r = p * b - (1.0 - p)
         elif signal.expected_gross_r is not None:
             gross_r = signal.expected_gross_r
+        elif ctx.baseline_expected_r is not None:
+            gross_r = ctx.baseline_expected_r
+        elif research_skip_expectancy:
+            gross_r = float("nan")
         else:
             return reject("Kein Erwartungswert bestimmbar (p/Ziel oder expected_gross_r fehlt)", cost_r=cost_r)
         exp_r = gross_r - cost_r
-        if gross_r < self.r.min_gain_to_cost_ratio * cost_r:
+        if research_skip_expectancy:
+            pass
+        elif gross_r < self.r.min_gain_to_cost_ratio * cost_r:
             return reject(f"Erwarteter Gewinn {gross_r:.3f} R < {self.r.min_gain_to_cost_ratio}x Kosten",
                           expected_r=exp_r, cost_r=cost_r)
-        if exp_r < self.r.min_expected_r:
+        elif exp_r < self.r.min_expected_r:
             return reject(f"E[R] {exp_r:.3f} < {self.r.min_expected_r}", expected_r=exp_r, cost_r=cost_r)
 
         # --- Positionsgröße
@@ -166,6 +181,8 @@ class RiskEngine:
                 sizing = alt
         if sizing.quantity < 1:
             return reject("Positionsgröße < 1: " + "; ".join(sizing.notes), expected_r=exp_r, cost_r=cost_r)
+        if research_skip_expectancy:
+            reasons.append("RESEARCH: E[R]-Schwellen übersprungen (nur Trainingsfenster)")
 
         # --- Offenes Gesamtrisiko (inkl. Swing-Unterbudget)
         qty = sizing.quantity
