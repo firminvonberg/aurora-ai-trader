@@ -78,6 +78,9 @@ instruments:
     group: us_index
     commission_per_side: 0.25
     fees_per_side: 0.37
+    session_tz: America/New_York
+    session_open: "09:30"
+    session_close: "16:00"
   MNQ:
     symbol: MNQ
     trading_class: MNQ
@@ -89,6 +92,9 @@ instruments:
     group: us_index
     commission_per_side: 0.25
     fees_per_side: 0.37
+    session_tz: America/New_York
+    session_open: "09:30"
+    session_close: "16:00"
   FDXS:
     symbol: DAX
     trading_class: FDXS
@@ -100,6 +106,9 @@ instruments:
     group: eu_index
     commission_per_side: 0.30
     fees_per_side: 0.10
+    session_tz: Europe/Berlin
+    session_open: "09:00"
+    session_close: "17:30"
   FSXE:
     symbol: ESTX50
     trading_class: FSXE
@@ -111,6 +120,9 @@ instruments:
     group: eu_index
     commission_per_side: 0.30
     fees_per_side: 0.10
+    session_tz: Europe/Berlin
+    session_open: "09:00"
+    session_close: "17:30"
   MGC:
     symbol: MGC
     trading_class: MGC
@@ -122,6 +134,9 @@ instruments:
     group: metals
     commission_per_side: 0.25
     fees_per_side: 0.40
+    session_tz: America/New_York
+    session_open: "08:20"
+    session_close: "13:30"
   MCL:
     symbol: MCL
     trading_class: MCL
@@ -133,6 +148,9 @@ instruments:
     group: energy
     commission_per_side: 0.25
     fees_per_side: 0.40
+    session_tz: America/New_York
+    session_open: "09:00"
+    session_close: "14:30"
 
 fx_rates_to_account:               # Annahme für Backtests; live aus IBKR-Kontodaten
   EUR: 1.0

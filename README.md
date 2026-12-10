@@ -3,7 +3,7 @@
 Modulares, risikokontrolliertes Trading-System für Interactive Brokers (TWS API, Python).
 Grundlage ist das Strategiedokument v0.2 (Profil B+, drei Ertragsmotoren, Kostenhebel).
 
-> **Status: Phase 0–2 (Fundament, DATA_ONLY-Anbindung, Risk Engine, Backtest-Kern).**
+> **Status: Phase 0–3b (Fundament, DATA_ONLY-Anbindung, Risk Engine, Backtester, Strategien, Walk-Forward, Meta-Labeling).**
 > Echtgeldorders sind im Code gesperrt. Es gibt in dieser Version keinen Schalter, der das ändert.
 > Kein Teil dieses Codes ist ein Beleg für eine profitable Strategie.
 
@@ -65,7 +65,29 @@ aurora check-config                 # Modus, Profil, Instrumente anzeigen
 aurora connect FSXE MES             # read-only: Konto, Positionen, Kontrakte qualifizieren
 aurora download FSXE --days 5       # 1-Min-Bars laden, prüfen, in SQLite cachen
 python scripts/feasibility.py --equity 5000 --price FDXS=24000   # Welche Instrumente passen zum Kapital?
+
+# Research: Walk-Forward + Monte Carlo + Akzeptanzbericht + Meta-Labeling-Prüfung
+aurora download FSXE --days 365 --expiry 202703          # Historie laden (je Kontraktmonat)
+aurora research FSXE --bar-minutes 15 --equity 5000 --events config/events.example.csv
+aurora research FSXE --synthetic --days 400 --train-months 6 --test-months 2   # nur Pipeline-Test
 ```
+
+Der Bericht landet in `reports/research_report.md`. Ergebnisse auf synthetischen Daten sagen nichts
+über Profitabilität aus.
+
+## Strategien (Phase 3)
+
+| Motor | Strategie | Regime | Einstieg | Ausstieg |
+|---|---|---|---|---|
+| E1 | `OpeningRangeBreakout` | Trend | Limit zum Schluss der Ausbruchs-Bar, rel. Volumen ≥ 1,2 | Strukturstop (anderes OR-Ende, 1–2,5 ATR), Ziel 2 R, Trailing |
+| E1 | `TrendPullback` | Trend | Rücksetzer an EMA(20), Wiederaufnahme | Strukturstop, Ziel 2 R, Trailing |
+| E2 | `VWAPMeanReversion` | Seitwärts ruhig | ≥ 2 ATR vom Session-VWAP | Ziel VWAP, Stop 1,5 ATR |
+| E3 | `DonchianTrend` | alle außer Stress | 55-Tage-Ausbruch mit EMA50/200-Filter | 3-ATR-Stop, ATR-Trailing |
+
+Validierung: Im Trainingsfenster laufen die Regeln ohne E[R]-Schwelle (alle anderen Limits aktiv);
+daraus werden Trefferquote und Brutto-E[R] geschätzt. Im Testfenster entscheidet die Risk Engine mit
+diesen Baselines. Meta-Labeling wird nur freigegeben, wenn es in Purged-CV Brier-Score und mittleren R
+gegenüber „alle Signale nehmen" verbessert.
 
 ## Struktur
 
@@ -77,8 +99,11 @@ src/aurora/
   risk/          cost_model.py, position_sizing.py, risk_engine.py, kill_switch.py
   portfolio/     capital_manager.py (Drawdown, Tages-/Wochenverlust, Reserve)
   backtest/      engine.py (Kosten, Slippage, Limit-Füllmodell, Trailing, Teilverkauf), metrics.py
-  intelligence/  indicators.py (ATR, EMA)
-  strategies/    base.py (gemeinsame Schnittstelle für Backtest und Live)
+  backtest/      walk_forward.py, monte_carlo.py, acceptance.py
+  intelligence/  indicators.py, technical_analysis.py (Features), market_regime.py, meta_labeling.py
+  news/          event_calendar.py (Blackout-Fenster um Top-Events)
+  strategies/    base.py, intraday.py (E1, E2), swing.py (E3), manager.py (Regime-Matrix, Baselines)
+  research.py    Walk-Forward-Bericht
 ```
 
 ## Fahrplan
@@ -89,10 +114,17 @@ src/aurora/
 | 1 | IBKR DATA_ONLY, Datenpipeline, Cache | ✅ Code + Unit-Tests; Integrationstest gegen Paper-TWS steht aus |
 | 2 | Backtest-Kern mit Kosten- und Füllmodell, Metriken | ✅ |
 | 4 | Risk Engine + Kill Switch | ✅ Kern (vorgezogen, da Backtester sie nutzt) |
-| 3 | Strategien E1/E2/E3, Features, Regime, Walk-Forward, Monte Carlo | nächster Schritt |
-| 3b | Meta-Labeling, kalibrierte Größensteuerung | danach |
+| 3 | Strategien E1/E2/E3, Features, Regime, Walk-Forward, Monte Carlo | ✅ Code; Bericht auf echten Daten steht aus |
+| 3b | Meta-Labeling, kalibrierte Größensteuerung | ✅ Code; Freigabe nur bei Nachweis |
 | 5 | PAPER_TRADING: Bracket-Orders, Reconciliation, Journal | nach bestandener Validierung |
 | 6 | Dashboard, News-LLM, Volatilitätsprognose, Drift-Erkennung | später |
+
+## Wichtiger Befund zum Kapital
+
+Mit 5.000 € und Profil B+ (Hebelgrenze Index 4) sind nur Micro-Euro-Stoxx (FSXE) und Micro-Öl (MCL)
+handelbar, und auch das nur mit dem Ausnahme-Risiko von 0,75 % und Stops von etwa 28–34 Punkten bei FSXE.
+MES, MNQ, Micro-DAX und Micro-Gold überschreiten mit einem einzigen Kontrakt die Hebelgrenze.
+Siehe `scripts/feasibility.py`. Entscheidung (Dez. 2026): Grenzen bleiben, Backtests laufen für alle Instrumente.
 
 ## Bekannte Annahmen
 

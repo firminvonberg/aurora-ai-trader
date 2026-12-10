@@ -28,6 +28,9 @@ from ..risk.risk_engine import MarketContext, RiskEngine
 from ..strategies.base import Strategy
 from .metrics import compute_metrics
 
+if False:  # pragma: no cover - nur für Typprüfung
+    from ..strategies.manager import StrategyManager
+
 
 @dataclass
 class Trade:
@@ -45,6 +48,9 @@ class Trade:
     costs: float = 0.0        # Gebühren (Slippage steckt in den Preisen)
     initial_risk: float = 0.0  # Kontowährung
     expected_r: float | None = None
+    cost_r: float | None = None
+    signal_ts: datetime | None = None
+    features: dict = field(default_factory=dict)
 
     @property
     def r_multiple(self) -> float:
@@ -71,6 +77,7 @@ class _Pending:
     signal: Signal
     quantity: int
     expected_r: float | None
+    cost_r: float | None
     created: datetime
 
 
@@ -82,7 +89,17 @@ class BacktestResult:
     metrics: dict = field(default_factory=dict)
 
     def trades_frame(self) -> pd.DataFrame:
-        rows = [{**t.__dict__, "side": t.side.value, "r_multiple": t.r_multiple} for t in self.trades]
+        rows = [{**{k: v for k, v in t.__dict__.items() if k != "features"}, "side": t.side.value,
+                 "r_multiple": t.r_multiple} for t in self.trades]
+        cols = ["instrument", "strategy", "side", "quantity", "entry_ts", "entry_price", "initial_stop", "exit_ts",
+                "exit_price", "exit_reason", "pnl", "costs", "initial_risk", "expected_r", "cost_r", "signal_ts",
+                "r_multiple"]
+        return pd.DataFrame(rows, columns=cols)
+
+    def features_frame(self) -> pd.DataFrame:
+        """Feature-Snapshots zum Signalzeitpunkt plus Ergebnis (für Meta-Labeling)."""
+        rows = [{**t.features, "signal_ts": t.signal_ts, "exit_ts": t.exit_ts, "strategy": t.strategy,
+                 "instrument": t.instrument, "side": t.side.value, "r_multiple": t.r_multiple} for t in self.trades]
         return pd.DataFrame(rows)
 
 
@@ -90,18 +107,20 @@ class Backtester:
     def __init__(
         self,
         config: AuroraConfig,
-        strategies: list[Strategy],
+        strategies: list[Strategy] | None = None,
         start_equity: float = 5000.0,
-        regime_fn: Callable[[str, pd.DataFrame], MarketContext] | None = None,
-        force_flat_fn: Callable[[datetime], bool] | None = None,
+        manager: "StrategyManager | None" = None,
+        force_flat_fn: Callable[[str, datetime], bool] | None = None,
         atr_period: int = 14,
         warmup_bars: int = 20,
+        research_skip_expectancy: bool = False,
     ):
         self.cfg = config
-        self.strategies = strategies
+        self.manager = manager
+        self.strategies = manager.strategies if manager is not None else (strategies or [])
         self.start_equity = start_equity
-        self.regime_fn = regime_fn
         self.force_flat_fn = force_flat_fn
+        self.research = research_skip_expectancy
         self.atr_period = atr_period
         self.warmup_bars = warmup_bars
         self.specs = config.instrument_specs()
@@ -114,6 +133,13 @@ class Backtester:
         risk = RiskEngine(self.cfg, capital, KillSwitch())
 
         atrs = {k: atr_indicator(df, self.atr_period) for k, df in data.items()}
+        if self.manager is not None:
+            for k, df in data.items():
+                self.manager.prepare(k, df)
+        else:
+            for k, df in data.items():
+                for strat in self.strategies:
+                    strat.prepare(k, self.specs[k], df, pd.DataFrame(index=df.index))
         timeline = sorted(set().union(*[df.index for df in data.values()]))
         pos_idx = {k: {ts: i for i, ts in enumerate(df.index)} for k, df in data.items()}
 
@@ -145,7 +171,8 @@ class Backtester:
                         r_pts = abs(fill - sig.stop_price)
                         tr = Trade(inst, sig.strategy, sig.side, pend.quantity, ts, fill, sig.stop_price,
                                    costs=fee, initial_risk=r_pts * spec.multiplier * fx * pend.quantity,
-                                   expected_r=pend.expected_r)
+                                   expected_r=pend.expected_r, cost_r=pend.cost_r, signal_ts=pend.created,
+                                   features=dict(sig.features))
                         open_pos[inst] = _Open(
                             Position(inst, sig.side, pend.quantity, fill, sig.stop_price, sig.engine),
                             spec, fx, tr, sig.target_price, r_pts, fill,
@@ -178,7 +205,7 @@ class Backtester:
                 op.bars_held += 1
                 cur_atr = atrs[inst].iloc[i]
                 self._update_trailing(op, close, cur_atr, exits)
-                flat = self.force_flat_fn(ts) if self.force_flat_fn else False
+                flat = self.force_flat_fn(inst, ts) if self.force_flat_fn else False
                 time_exit = exits.time_exit_bars and op.bars_held >= exits.time_exit_bars
                 if flat or time_exit:
                     # Ausstieg zum Open der nächsten Bar ist realistischer; vereinfachend zum Close mit Slippage
@@ -192,21 +219,23 @@ class Backtester:
                 i = pos_idx[inst].get(ts)
                 if i is None or i + 1 < self.warmup_bars:
                     continue
-                if self.force_flat_fn and self.force_flat_fn(ts):
+                if self.force_flat_fn and self.force_flat_fn(inst, ts):
                     continue
                 history = df.iloc[: i + 1]
                 for strat in self.strategies:
                     for sig in strat.generate_signals(inst, history):
                         if inst in pending:
                             continue
-                        ctx = self.regime_fn(inst, history) if self.regime_fn else MarketContext(price=float(history["close"].iloc[-1]))
-                        ctx.price = float(history["close"].iloc[-1])
-                        if ctx.baseline_probability is None:
-                            ctx.baseline_probability = strat.baseline_probability(inst)
+                        if self.manager is not None:
+                            ctx = self.manager.context(inst, history, strat)
+                        else:
+                            ctx = MarketContext(price=float(history["close"].iloc[-1]),
+                                                baseline_probability=strat.baseline_probability(inst))
                         ctx.prices = {k: float(data[k]["close"].iloc[pos_idx[k][ts]]) for k in open_pos if ts in pos_idx[k]}
-                        dec = risk.evaluate(sig, [o.pos for o in open_pos.values()], ctx)
+                        dec = risk.evaluate(sig, [o.pos for o in open_pos.values()], ctx,
+                                            research_skip_expectancy=self.research)
                         if dec.approved:
-                            pending[inst] = _Pending(sig, dec.quantity, dec.expected_r, ts)
+                            pending[inst] = _Pending(sig, dec.quantity, dec.expected_r, dec.cost_r, ts)
                         else:
                             rejections.append((ts, inst, dec.reasons[-1] if dec.reasons else ""))
 
@@ -224,6 +253,29 @@ class Backtester:
         return result
 
     # ------------------------------------------------------------------
+    @staticmethod
+    # ------------------------------------------------------------------
+    @staticmethod
+    def session_flat_fn(config: AuroraConfig, minutes_before_close: int | None = None,
+                        intraday_instruments: set[str] | None = None,
+                        bar_minutes: float = 5) -> Callable[[str, datetime], bool]:
+        """True, wenn das Ende der Bar (`ts` = Startzeit) `minutes_before_close` vor Session-Ende erreicht
+        oder die Bar außerhalb der Session liegt (keine Übernacht-Positionen)."""
+        mins = config.risk.flat_minutes_before_close if minutes_before_close is None else minutes_before_close
+        specs = config.instrument_specs()
+
+        def fn(inst: str, ts: datetime) -> bool:
+            if intraday_instruments is not None and inst not in intraday_instruments:
+                return False
+            spec = specs[inst]
+            local = pd.Timestamp(ts).tz_convert(spec.session_tz)
+            m = local.hour * 60 + local.minute + bar_minutes  # Ende der Bar
+            oh, om = map(int, spec.session_open.split(":"))
+            ch, cm = map(int, spec.session_close.split(":"))
+            return m <= oh * 60 + om or m >= ch * 60 + cm - mins
+
+        return fn
+
     @staticmethod
     def _fill_entry(sig: Signal, bar: pd.Series, tick: float, ex) -> float | None:
         s = sig.side.sign

@@ -11,3 +11,4 @@ logs/
 *.sqlite
 *.db
 .DS_Store
+reports/
