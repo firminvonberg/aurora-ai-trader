@@ -6,8 +6,8 @@ venv/
 *.egg-info/
 .pytest_cache/
 .hypothesis/
-data/
-logs/
+/data/
+/logs/
 *.sqlite
 *.db
 .DS_Store
